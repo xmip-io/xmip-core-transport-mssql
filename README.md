@@ -2,7 +2,7 @@
 
 SQL Server transport: one row of a query is one Stream, a send is one INSERT;
 TDS 7.4 with SQL Server authentication. A technology of
-[xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+[xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 A Location logs in as its `user` with the password its secret holds, or as
 the user a Party's `password` identity names with that identity's secret
@@ -16,7 +16,7 @@ family speaks it (`accept_one` serves the far end).
 
 ## Acknowledgement
 
-`accept` is every SQL technology's (`transport::sql::accept`): [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport)'s README. On SQL Server it is a statement — `DELETE FROM inbox WHERE id = @P1`, an `UPDATE` of a status column — with the row's name in place of `@P1` (the first parameter of a parameterized T-SQL statement as drivers write it for `sp_executesql`; this client sends the statement as an SQL batch), written as T-SQL's string literal, `N'…'`; it runs on the connection kept for the server and database, as one SQL batch, which commits itself (autocommit). A query that consumes as it reads is a `DELETE … OUTPUT deleted.*`.
+`accept` is every SQL technology's (`transport::sql::accept`): [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport)'s README. On SQL Server it is a statement — `DELETE FROM inbox WHERE id = @P1`, an `UPDATE` of a status column — with the row's name in place of `@P1` (the first parameter of a parameterized T-SQL statement as drivers write it for `sp_executesql`; this client sends the statement as an SQL batch), written as T-SQL's string literal, `N'…'`; it runs on the connection kept for the server and database, as one SQL batch, which commits itself (autocommit). A query that consumes as it reads is a `DELETE … OUTPUT deleted.*`.
 
 The SQL it writes and its far end reads — bracketed identifiers, `N'…'`
 literals, the `0x…` binary literal, the one INSERT with its table and column
@@ -50,4 +50,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

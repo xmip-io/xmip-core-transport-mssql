@@ -3,7 +3,7 @@ name = "xmip-core-transport-mssql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-mssql"
+repository = "https://github.com/xmip-io/xmip-core-transport-mssql"
 description = "SQL Server transport: one row of a query is one Stream, a send is one INSERT; TDS 7.4 with SQL Server authentication. A xmip-core-transport technology."
 publish.workspace = true
 
