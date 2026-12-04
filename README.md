@@ -4,6 +4,11 @@ SQL Server transport: one row of a query is one Stream, a send is one INSERT;
 TDS 7.4 with SQL Server authentication. A technology of
 [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
 
+A Location logs in as its `user` with the password its secret holds, or as
+the user a Party's `password` identity names with that identity's secret
+(ADR-0019, clause 3, amendments 2026-12-03 and 2026-12-04;
+`Configured::FRAMES` = `Login`, which `authenticate/password` presents). TLS is not spoken, so no client certificate is presented.
+
 The transport is every SQL technology's, `transport::sql::SqlTransport`, over
 this crate's `Mssql` wire (2026-11-13): its name and schemes, its settings,
 T-SQL, and the Tabular Data Stream, both halves, which stays here — no other

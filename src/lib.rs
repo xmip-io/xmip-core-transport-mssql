@@ -127,11 +127,14 @@ impl Wire for Mssql {
         &TSQL
     }
 
+    /// The login's password already said by its presenter, which LOGIN7
+    /// encodes as its own.
     fn connect(
         &self,
         server: &str,
         database: &str,
         login: &Login,
+        _presenting: Option<&transport::Presenting>,
         timeout: Option<Duration>,
     ) -> Result<Client> {
         Client::connect(server, database, login, timeout)
@@ -544,16 +547,42 @@ mod tests {
             .with_password(password)
             .timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let secured = kept.secured("partner-x.sql");
+        let presenting = kept.presenting("partner-x.sql");
         let sender = std::thread::spawn(move || {
             MssqlTransport::new(address, "orders", "xmip")
                 .timing_out_after(secs(2))
-                .secured_by(secured)?
+                .presenting(presenting)?
                 .send("inbox/payload", b"keyed")
         });
         let mut session = accept_one(&far_end, &listener).expect("the login is checked");
         let inserted = session.next_insert().expect("insert").expect("one");
         assert_eq!(inserted.bytes, b"keyed");
         sender.join().expect("thread").expect("sent");
+
+        // A Party's password identity logs in as the user its value names,
+        // never the `user` setting's, and is never said (ADR-0019, clause
+        // 3, amendment 2026-12-03).
+        let theirs = Kept::drawn();
+        kept.set("party-x.sql", xcore::SecretKind::Password, &theirs);
+        let password = (transport::Frame::Login, "party-x-user", "party-x.sql");
+        let party = kept.party("party-x", &[password]);
+        assert!(!format!("{party:?}").contains(&theirs), "{party:?}");
+        let far_end = MssqlTransport::new("127.0.0.1:0", "orders", "party-x-user")
+            .with_password(theirs)
+            .timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let sender = std::thread::spawn(move || {
+            MssqlTransport::new(address, "orders", "xmip")
+                .timing_out_after(secs(2))
+                .presenting(party)?
+                .send("inbox/payload", b"theirs")
+        });
+        let mut session = accept_one(&far_end, &listener).expect("the Party's login");
+        let inserted = session.next_insert().expect("insert").expect("one");
+        assert_eq!(inserted.bytes, b"theirs");
+        sender
+            .join()
+            .expect("thread")
+            .expect("sent as the Party's user");
     }
 }
