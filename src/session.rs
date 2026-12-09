@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use sql::{TSQL, Verb};
 use transport::error::{Result, TransportError, protocol_error};
-use transport::sql::{Answering, Column as Held, Inserted, Rows, next_insert, table};
+use transport::sql::{Answering, Column as Held, Event, Rows, next_insert, table};
 use transport::{Login, Taken, socket};
 
 use crate::batch::read_batch;
@@ -32,39 +32,15 @@ const LOGIN_FAILED: i32 = 18456;
 /// The number it answers a syntax error with.
 const SYNTAX_ERROR: i32 = 102;
 
-/// What the client did, as [`Session::next_event`] reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// The client ran a SELECT; here it is.
-    Selected(String),
-    /// The client inserted one value; here is the Stream.
-    Inserted(Taken),
-    /// The client ran something else; here it is.
-    Executed(String),
-}
+/// How a batch is answered: rows, done, or refused as SQL Server refuses
+/// one.
+pub type Answer = transport::sql::Answer<Refused>;
 
-impl Inserted for Event {
-    fn inserted(self) -> Option<Taken> {
-        match self {
-            Self::Inserted(arrived) => Some(arrived),
-            Self::Selected(_) | Self::Executed(_) => None,
-        }
-    }
-}
-
-/// How a batch is answered.
+/// A batch refused: SQL Server's error number and its message.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Rows {
-        columns: Vec<String>,
-        rows: Vec<Vec<Option<String>>>,
-    },
-    /// Done, this many rows touched.
-    Complete(u64),
-    Error {
-        number: i32,
-        message: String,
-    },
+pub struct Refused {
+    pub number: i32,
+    pub message: String,
 }
 
 /// One client's connection at the far end, logged in.
@@ -275,10 +251,10 @@ impl Session {
                     )
                 }
                 None => (
-                    Answer::Error {
+                    Answer::Error(Refused {
                         number: SYNTAX_ERROR,
                         message: "only INSERT INTO t (c) VALUES (...) is served here".to_string(),
-                    },
+                    }),
                     Event::Executed(sql),
                 ),
             },
@@ -304,7 +280,7 @@ impl Session {
                 status: DONE_COUNT,
                 rows: *rows,
             }],
-            Answer::Error { number, message } => vec![
+            Answer::Error(Refused { number, message }) => vec![
                 Token::Error(Message::new(*number, 16, message.clone())),
                 Token::Done {
                     status: DONE_ERROR,

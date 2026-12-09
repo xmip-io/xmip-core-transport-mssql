@@ -196,8 +196,9 @@ pub fn sql_error(message: &Message) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Answer, Event, Session};
+    use crate::session::{Answer, Refused, Session};
     use std::net::TcpListener;
+    use transport::sql::Event;
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -225,9 +226,11 @@ mod tests {
                     &[&[Some("1"), None], &[None, Some("x")]],
                 )
                 .answering(|sql| {
-                    sql.contains("boom").then(|| Answer::Error {
-                        number: 208,
-                        message: "Invalid object name 'boom'.".to_string(),
+                    sql.contains("boom").then(|| {
+                        Answer::Error(Refused {
+                            number: 208,
+                            message: "Invalid object name 'boom'.".to_string(),
+                        })
                     })
                 });
             let events = session.serve().expect("serving");

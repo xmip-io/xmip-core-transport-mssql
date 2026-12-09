@@ -92,11 +92,13 @@ use std::time::Duration;
 #[cfg(feature = "default")]
 pub use client::{Client, QueryResult};
 #[cfg(feature = "default")]
-pub use session::{Answer, Event, Session};
+pub use session::{Answer, Refused, Session};
 #[cfg(feature = "default")]
 use sql::{Dialect, TSQL};
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
+#[cfg(feature = "default")]
+pub use transport::sql::Event;
 #[cfg(feature = "default")]
 use transport::sql::{Probe, Rows, SqlTransport, Wire};
 #[cfg(feature = "default")]
@@ -509,9 +511,11 @@ mod tests {
         let mut session = accept_one(&far_end, &listener)
             .expect("accepting")
             .answering(|sql| {
-                sql.contains("[missing]").then(|| Answer::Error {
-                    number: 208,
-                    message: "Invalid object name 'missing'.".to_string(),
+                sql.contains("[missing]").then(|| {
+                    Answer::Error(Refused {
+                        number: 208,
+                        message: "Invalid object name 'missing'.".to_string(),
+                    })
                 })
             });
         let event = session.next_event().expect("batch").expect("one");
