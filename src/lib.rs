@@ -397,9 +397,7 @@ mod tests {
             [0xff, 0xfe],
             "a binary column, so the binary literal"
         );
-        let error = accept_one(&far_end, &listener)
-            .err()
-            .expect("wrong password");
+        let error = accept_one(&far_end, &listener).expect_err("wrong password");
         assert!(error.message.contains("Login failed"));
         let (bad_target, refused) = sender.join().expect("thread").expect("sending");
         assert!(!bad_target.expect_err("not a column").retryable);

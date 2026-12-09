@@ -31,6 +31,7 @@ pub struct QueryResult {
 
 /// One logged-in connection, kept between batches while the server keeps
 /// it open.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     pub(crate) writer: TcpStream,
@@ -58,7 +59,7 @@ impl Client {
             packet_size: DEFAULT_PACKET_SIZE,
             program: String::new(),
         };
-        client.write(PRELOGIN, &encode_prelogin(&Prelogin::default()))?;
+        client.write(PRELOGIN, &encode_prelogin(&Prelogin::default())?)?;
         let answer = read_prelogin(&client.read()?)?;
         if answer.encryption != ENCRYPT_NOT_SUP && answer.encryption != ENCRYPT_OFF {
             return Err(TransportError::permanent(
@@ -66,7 +67,7 @@ impl Client {
             ));
         }
         let login = Login7::new(login.clone(), database);
-        client.write(LOGIN7, &encode_login7(&login))?;
+        client.write(LOGIN7, &encode_login7(&login)?)?;
         let body = client.read()?;
         let mut tokens = TokenStream::new(&body);
         let mut acknowledged = false;
@@ -269,8 +270,10 @@ mod tests {
             let demand = encode_prelogin(&Prelogin {
                 encryption: crate::prelogin::ENCRYPT_REQ,
                 ..Prelogin::default()
-            });
-            let no_ack = crate::token::encode_tokens(&[Token::Done { status: 0, rows: 0 }]);
+            })
+            .expect("encoded");
+            let no_ack = crate::token::encode_tokens(&[Token::Done { status: 0, rows: 0 }])
+                .expect("encoded");
             for answer in [
                 crate::wire::packets(TABULAR_RESULT, &demand, DEFAULT_PACKET_SIZE),
                 crate::wire::packets(SQL_BATCH, &demand, DEFAULT_PACKET_SIZE),
@@ -279,34 +282,31 @@ mod tests {
             ] {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut sink = [0u8; 1024];
-                let _ = std::io::Read::read(&mut stream, &mut sink);
+                std::io::Read::read(&mut stream, &mut sink).expect("the pre-login");
                 if answer == crate::wire::packets(TABULAR_RESULT, &no_ack, DEFAULT_PACKET_SIZE) {
-                    let agreed = encode_prelogin(&Prelogin::default());
+                    let agreed = encode_prelogin(&Prelogin::default()).expect("encoded");
                     let packet = crate::wire::packets(TABULAR_RESULT, &agreed, DEFAULT_PACKET_SIZE);
                     std::io::Write::write_all(&mut stream, &packet).expect("write");
-                    let _ = std::io::Read::read(&mut stream, &mut sink);
+                    std::io::Read::read(&mut stream, &mut sink).expect("the login");
                 }
                 std::io::Write::write_all(&mut stream, &answer).expect("write");
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the client may hang up on the answer; the drain only waits for it"
+                )]
                 let _ = std::io::Read::read(&mut stream, &mut sink);
             }
         });
         let login = Login::new("xmip", "");
         let connect = || Client::connect(&address, "orders", &login, Some(secs(2)));
-        let error = connect().err().expect("encryption");
+        let error = connect().expect_err("encryption");
         assert!(!error.retryable);
         assert!(error.message.contains("ADR-0033"), "{error}");
+        assert!(connect().expect_err("wrong type").message.contains("0x01"));
+        assert!(!connect().expect_err("not the protocol").retryable);
         assert!(
             connect()
-                .err()
-                .expect("wrong type")
-                .message
-                .contains("0x01")
-        );
-        assert!(!connect().err().expect("not the protocol").retryable);
-        assert!(
-            connect()
-                .err()
-                .expect("no ack")
+                .expect_err("no ack")
                 .message
                 .contains("acknowledge")
         );

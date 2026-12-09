@@ -7,6 +7,7 @@
 //! reads exactly this.
 
 use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
 use transport::error::{Result, protocol_error};
 
 /// The transaction-descriptor header, the one every batch carries.
@@ -19,11 +20,11 @@ const HEADERS_LENGTH: u32 = 22;
 #[must_use]
 pub fn encode_batch(sql: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(22 + sql.len() * 2);
-    out.extend_from_slice(&HEADERS_LENGTH.to_le_bytes());
-    out.extend_from_slice(&(HEADERS_LENGTH - 4).to_le_bytes());
-    out.extend_from_slice(&TRANSACTION_HEADER.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes()); // no transaction
-    out.extend_from_slice(&1u32.to_le_bytes()); // one outstanding request
+    out.u32_le(HEADERS_LENGTH)
+        .u32_le(HEADERS_LENGTH - 4)
+        .u16_le(TRANSACTION_HEADER)
+        .u64_le(0) // no transaction
+        .u32_le(1); // one outstanding request
     out.extend(codec::utf16::encode(sql));
     out
 }
@@ -35,13 +36,12 @@ pub fn encode_batch(sql: &str) -> Vec<u8> {
 /// UTF-16.
 pub fn read_batch(body: &[u8]) -> Result<String> {
     let mut cursor = Cursor::new(body);
-    let total = usize::try_from(cursor.u32_le()?).unwrap_or(usize::MAX);
+    let past = || protocol_error("headers that run past the batch");
+    let total = usize::try_from(cursor.u32_le()?).map_err(|_| past())?;
     let rest = total
         .checked_sub(4)
         .ok_or_else(|| protocol_error("a headers length under four"))?;
-    cursor
-        .skip(rest)
-        .map_err(|_| protocol_error("headers that run past the batch"))?;
+    cursor.skip(rest).map_err(|_| past())?;
     Ok(codec::utf16::decode(cursor.remaining())?)
 }
 

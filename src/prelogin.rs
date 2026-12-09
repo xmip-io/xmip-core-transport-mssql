@@ -9,7 +9,8 @@
 //! else in the table is read past.
 
 use codec::cursor::Cursor;
-use transport::error::{Result, protocol_error};
+use codec::writer::ByteWriter;
+use transport::error::{Result, TransportError, protocol_error};
 
 /// The sender's version: four bytes of version, two of sub-build.
 pub const VERSION: u8 = 0x00;
@@ -56,8 +57,13 @@ impl Default for Prelogin {
 }
 
 /// `prelogin` as the payload on the wire.
-#[must_use]
-pub fn encode_prelogin(prelogin: &Prelogin) -> Vec<u8> {
+///
+/// # Errors
+/// An instance name past what an option's two-byte offset and length say.
+pub fn encode_prelogin(prelogin: &Prelogin) -> Result<Vec<u8>> {
+    let unframed = || {
+        TransportError::permanent("a pre-login option past what its two-byte offset and length say")
+    };
     let mut instance = prelogin.instance.as_bytes().to_vec();
     instance.push(0);
     let options: [(u8, Vec<u8>); 5] = [
@@ -71,16 +77,14 @@ pub fn encode_prelogin(prelogin: &Prelogin) -> Vec<u8> {
     let mut table = Vec::with_capacity(base);
     let mut data = Vec::new();
     for (token, bytes) in &options {
-        table.push(*token);
-        let offset = u16::try_from(base + data.len()).unwrap_or(u16::MAX);
-        table.extend_from_slice(&offset.to_be_bytes());
-        let length = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
-        table.extend_from_slice(&length.to_be_bytes());
+        let offset = u16::try_from(base + data.len()).map_err(|_| unframed())?;
+        let length = u16::try_from(bytes.len()).map_err(|_| unframed())?;
+        table.byte(*token).u16_be(offset).u16_be(length);
         data.extend_from_slice(bytes);
     }
     table.push(TERMINATOR);
     table.extend(data);
-    table
+    Ok(table)
 }
 
 /// The pre-login a payload carries. An option missing from the table is
@@ -139,7 +143,7 @@ mod tests {
             thread_id: 0x1234,
             mars: true,
         };
-        let bytes = encode_prelogin(&prelogin);
+        let bytes = encode_prelogin(&prelogin).expect("encoded");
         assert_eq!(
             &bytes[..5],
             &[VERSION, 0, 26, 0, 6],
@@ -147,7 +151,12 @@ mod tests {
         );
         assert_eq!(bytes[25], TERMINATOR);
         assert_eq!(read_prelogin(&bytes).expect("read"), prelogin);
-        let plain = encode_prelogin(&Prelogin::default());
+        let long = Prelogin {
+            instance: "i".repeat(70_000),
+            ..Prelogin::default()
+        };
+        assert!(encode_prelogin(&long).is_err(), "past a two-byte length");
+        let plain = encode_prelogin(&Prelogin::default()).expect("encoded");
         let read = read_prelogin(&plain).expect("read");
         assert_eq!(read.encryption, ENCRYPT_NOT_SUP);
         assert_eq!(read.instance, "");

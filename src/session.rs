@@ -67,6 +67,7 @@ pub enum Answer {
     },
 }
 
+/// One client's connection at the far end, logged in.
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -76,6 +77,20 @@ pub struct Session {
     rows: Rows<String>,
     answering: Option<Answering<Answer>>,
     column: Held,
+}
+
+/// The connection, the login and the table; the answering closure has no
+/// `Debug` and is left out.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("peer", &self.peer)
+            .field("login", &self.login)
+            .field("columns", &self.columns)
+            .field("rows", &self.rows)
+            .field("column", &self.column)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -109,7 +124,7 @@ impl Session {
             version: [16, 0, 4, 0, 0, 0],
             ..Prelogin::default()
         };
-        session.write(TABULAR_RESULT, &encode_prelogin(&answer))?;
+        session.write(TABULAR_RESULT, &encode_prelogin(&answer)?)?;
         session.login = read_login7(&session.read(LOGIN7)?)?;
         let presented = &session.login.login;
         let refused = expected.is_some_and(|expected| {
@@ -305,7 +320,7 @@ impl Session {
     }
 
     fn write_tokens(&mut self, tokens: &[Token]) -> Result<()> {
-        self.write(TABULAR_RESULT, &encode_tokens(tokens))
+        self.write(TABULAR_RESULT, &encode_tokens(tokens)?)
     }
 
     fn write(&mut self, kind: u8, payload: &[u8]) -> Result<()> {

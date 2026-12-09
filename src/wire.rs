@@ -35,11 +35,12 @@ pub const MIN_PACKET_SIZE: u16 = 512;
 /// The largest, which is also what a length field can carry.
 pub const MAX_PACKET_SIZE: u16 = 32767;
 
-/// One packet: the header, then `payload`.
-#[must_use]
-pub fn packet(kind: u8, status: u8, payload: &[u8], id: u8) -> Vec<u8> {
+/// One packet: the header, then `payload`, which [`packets`] cuts to what
+/// a packet holds.
+fn packet(kind: u8, status: u8, payload: &[u8], id: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LENGTH + payload.len());
-    let length = u16::try_from(HEADER_LENGTH + payload.len()).unwrap_or(u16::MAX);
+    let length = u16::try_from(HEADER_LENGTH + payload.len())
+        .expect("a packet should hold at most MAX_PACKET_SIZE bytes, as packets cuts it");
     out.byte(kind)
         .byte(status)
         .u16_be(length)
@@ -62,9 +63,10 @@ pub fn packets(kind: u8, payload: &[u8], packet_size: u16) -> Vec<u8> {
     };
     let last = chunks.len() - 1;
     let mut out = Vec::with_capacity(payload.len() + HEADER_LENGTH * chunks.len());
-    for (index, chunk) in chunks.iter().enumerate() {
+    // The packet id counts from zero and wraps after 255.
+    let ids = (0..=u8::MAX).cycle();
+    for (index, (chunk, id)) in chunks.iter().zip(ids).enumerate() {
         let status = if index == last { END_OF_MESSAGE } else { 0 };
-        let id = u8::try_from(index % 256).unwrap_or(0);
         out.extend(packet(kind, status, chunk, id));
     }
     out
@@ -207,25 +209,20 @@ pub trait TdsWrite {
     fn us_varchar(&mut self, text: &str) -> &mut Self;
 }
 
+// A ceiling, not a framing fault: the count says at most what its width
+// holds, and the text written is cut to the count, so the two agree.
 impl TdsWrite for Vec<u8> {
     fn b_varchar(&mut self, text: &str) -> &mut Self {
-        let units = counted(text, usize::from(u8::MAX));
-        self.byte(u8::try_from(units.len() / 2).unwrap_or(u8::MAX));
-        self.bytes(&units)
+        let units = codec::utf16::encode(text);
+        let chars = u8::try_from(units.len() / 2).unwrap_or(u8::MAX);
+        self.byte(chars).bytes(&units[..usize::from(chars) * 2])
     }
 
     fn us_varchar(&mut self, text: &str) -> &mut Self {
-        let units = counted(text, usize::from(u16::MAX));
-        self.u16_le(u16::try_from(units.len() / 2).unwrap_or(u16::MAX));
-        self.bytes(&units)
+        let units = codec::utf16::encode(text);
+        let chars = u16::try_from(units.len() / 2).unwrap_or(u16::MAX);
+        self.u16_le(chars).bytes(&units[..usize::from(chars) * 2])
     }
-}
-
-/// `text` as UCS-2, cut at `most` characters.
-fn counted(text: &str, most: usize) -> Vec<u8> {
-    let mut units = codec::utf16::encode(text);
-    units.truncate(most * 2);
-    units
 }
 
 #[cfg(test)]

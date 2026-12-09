@@ -10,8 +10,9 @@
 //! as well as written, because the far-end [`crate::Session`] reads it.
 
 use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
 use transport::Login;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
 
 use crate::wire::DEFAULT_PACKET_SIZE;
 
@@ -66,19 +67,24 @@ fn reveal(obscured: &[u8]) -> Vec<u8> {
 }
 
 /// `login` as the payload on the wire.
-#[must_use]
-pub fn encode_login7(login: &Login7) -> Vec<u8> {
+///
+/// # Errors
+/// A field longer than its two-byte character count says, or fields that
+/// run past what a two-byte offset reaches.
+pub fn encode_login7(login: &Login7) -> Result<Vec<u8>> {
+    let unframed =
+        || TransportError::permanent("a login field past what its two-byte offset and count say");
     let mut out = Vec::with_capacity(FIXED_LENGTH);
-    out.extend_from_slice(&0u32.to_le_bytes()); // length, written last
-    out.extend_from_slice(&TDS_7_4.to_le_bytes());
-    out.extend_from_slice(&login.packet_size.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // client program version
-    out.extend_from_slice(&std::process::id().to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // connection id
-    // fUseDB, fDatabase and fSetLang; fODBC; no type flags; nothing more.
-    out.extend_from_slice(&[0xE0, 0x02, 0x00, 0x00]);
-    out.extend_from_slice(&0i32.to_le_bytes()); // time zone
-    out.extend_from_slice(&0u32.to_le_bytes()); // LCID
+    out.u32_le(0) // the length, written last
+        .u32_le(TDS_7_4)
+        .u32_le(login.packet_size)
+        .u32_le(0) // client program version
+        .u32_le(std::process::id())
+        .u32_le(0) // connection id
+        // fUseDB, fDatabase and fSetLang; fODBC; no type flags; nothing more.
+        .bytes(&[0xE0, 0x02, 0x00, 0x00])
+        .i32_le(0) // time zone
+        .u32_le(0); // LCID
     let password = obscure(&codec::utf16::encode(&login.login.password));
     let fields: [Vec<u8>; FIELDS] = [
         codec::utf16::encode(&login.hostname),
@@ -93,24 +99,22 @@ pub fn encode_login7(login: &Login7) -> Vec<u8> {
     ];
     let mut tail = Vec::new();
     for field in &fields {
-        let offset = u16::try_from(FIXED_LENGTH + tail.len()).unwrap_or(u16::MAX);
-        let chars = u16::try_from(field.len() / 2).unwrap_or(u16::MAX);
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(&chars.to_le_bytes());
+        let offset = u16::try_from(FIXED_LENGTH + tail.len()).map_err(|_| unframed())?;
+        let chars = u16::try_from(field.len() / 2).map_err(|_| unframed())?;
+        out.u16_le(offset).u16_le(chars);
         tail.extend_from_slice(field);
     }
-    out.extend_from_slice(&[0u8; 6]); // client id
-    let end = u16::try_from(FIXED_LENGTH + tail.len()).unwrap_or(u16::MAX);
+    out.bytes(&[0u8; 6]); // client id
+    let end = u16::try_from(FIXED_LENGTH + tail.len()).map_err(|_| unframed())?;
     for _ in 0..3 {
         // SSPI, the attach-database file, the change of password: none.
-        out.extend_from_slice(&end.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.u16_le(end).u16_le(0);
     }
-    out.extend_from_slice(&0u32.to_le_bytes()); // long SSPI
+    out.u32_le(0); // long SSPI
     out.extend(tail);
-    let length = u32::try_from(out.len()).unwrap_or(u32::MAX);
-    out[..4].copy_from_slice(&length.to_le_bytes());
-    out
+    // The whole message is the fixed part and the tail: where `end` points.
+    out[..4].copy_from_slice(&u32::from(end).to_le_bytes());
+    Ok(out)
 }
 
 /// The login a payload carries, the password revealed.
@@ -180,12 +184,16 @@ mod tests {
             language: "us_english".into(),
             packet_size: 8000,
         };
-        let bytes = encode_login7(&login);
+        let bytes = encode_login7(&login).expect("encoded");
         assert_eq!(&bytes[4..8], &[0x04, 0x00, 0x00, 0x74], "TDS 7.4");
         assert_eq!(&bytes[36..38], &[94, 0], "the first field at 94");
         assert_eq!(bytes.len(), 94 + 2 * (6 + 4 + 7 + 11 + 10 + 25 + 10 + 6));
+        assert_eq!(
+            &bytes[..4],
+            &u32::try_from(bytes.len()).expect("short").to_le_bytes()
+        );
         assert_eq!(read_login7(&bytes).expect("read"), login);
-        let plain = encode_login7(&Login7::new(Login::new("xmip", ""), "orders"));
+        let plain = encode_login7(&Login7::new(Login::new("xmip", ""), "orders")).expect("encoded");
         let read = read_login7(&plain).expect("read");
         assert_eq!(read.login.user, "xmip");
         assert_eq!(read.login.password, "");
@@ -195,15 +203,17 @@ mod tests {
 
     #[test]
     fn what_is_not_a_login_is_refused() {
-        let mut old = encode_login7(&Login7::new(Login::new("x", "y"), "z"));
+        let mut old = encode_login7(&Login7::new(Login::new("x", "y"), "z")).expect("encoded");
         old[7] = 0x71;
         assert!(read_login7(&old).is_err(), "TDS 7.1");
         assert!(
             read_login7(&[0; 40]).is_err(),
             "shorter than the fixed part"
         );
-        let mut wild = encode_login7(&Login7::new(Login::new("x", "y"), "z"));
+        let mut wild = encode_login7(&Login7::new(Login::new("x", "y"), "z")).expect("encoded");
         wild[40] = 0xFF;
         assert!(read_login7(&wild).is_err(), "a field past the end");
+        let long = Login7::new(Login::new("x", "y"), "z".repeat(70_000));
+        assert!(encode_login7(&long).is_err(), "past a two-byte count");
     }
 }
