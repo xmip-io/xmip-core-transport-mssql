@@ -64,17 +64,14 @@ fn packet(out: &mut Vec<u8>, kind: u8, status: u8, payload: &[u8], id: u8) -> Re
 pub fn packets(kind: u8, payload: &[u8], packet_size: u16) -> Result<Vec<u8>> {
     let size = usize::from(packet_size.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE));
     let room = size.saturating_sub(HEADER_LENGTH);
-    // An empty message is one empty packet.
-    let chunks: Vec<&[u8]> = if payload.is_empty() {
-        vec![&[]]
-    } else {
-        payload.chunks(room).collect()
-    };
-    let headers = HEADER_LENGTH.saturating_mul(chunks.len());
+    // The payload cut where it lies; an empty message is one empty packet.
+    let chunks = payload.chunks(room);
+    let headers = HEADER_LENGTH.saturating_mul(chunks.len().max(1));
     let mut out = Vec::with_capacity(payload.len().saturating_add(headers));
+    let chunks = chunks.chain(payload.is_empty().then_some(payload));
     // The packet id counts from zero and wraps after 255.
     let ids = (0..=u8::MAX).cycle();
-    let mut numbered = chunks.iter().zip(ids).peekable();
+    let mut numbered = chunks.zip(ids).peekable();
     while let Some((chunk, id)) = numbered.next() {
         let status = if numbered.peek().is_none() {
             END_OF_MESSAGE
