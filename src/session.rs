@@ -145,18 +145,14 @@ impl Session {
             ])?;
             return Err(TransportError::permanent(message));
         }
-        let database = session.database().to_string();
+        let changed = format!("Changed database context to '{}'.", session.database());
         session.write_tokens(&[
             Token::EnvChange {
                 kind: ENV_DATABASE,
-                new: database.clone(),
+                new: session.database().to_string(),
                 old: "master".to_string(),
             },
-            Token::Info(Message::new(
-                5701,
-                0,
-                format!("Changed database context to '{database}'."),
-            )),
+            Token::Info(Message::new(5701, 0, changed)),
             Token::EnvChange {
                 kind: ENV_PACKET_SIZE,
                 new: DEFAULT_PACKET_SIZE.to_string(),
@@ -234,8 +230,7 @@ impl Session {
         match read_message(&mut self.reader)? {
             None => Ok(None),
             Some((SQL_BATCH, body)) => {
-                let sql = read_batch(&body)?;
-                let (answer, event) = self.answer(&sql);
+                let (answer, event) = self.answer(read_batch(&body)?);
                 self.write_answer(&answer)?;
                 Ok(Some(event))
             }
@@ -257,19 +252,20 @@ impl Session {
         Ok(events)
     }
 
-    fn answer(&mut self, sql: &str) -> (Answer, Event) {
-        if let Some(answer) = self.answering.as_mut().and_then(|f| f(sql)) {
-            return (answer, Event::Executed(sql.to_string()));
+    /// The answer to `sql`, and what the client did, which keeps it.
+    fn answer(&mut self, sql: String) -> (Answer, Event) {
+        if let Some(answer) = self.answering.as_mut().and_then(|f| f(&sql)) {
+            return (answer, Event::Executed(sql));
         }
-        match Verb::of_statement(sql) {
+        match Verb::of_statement(&sql) {
             Some(Verb::Select) => (
                 Answer::Rows {
                     columns: self.columns.clone(),
                     rows: self.rows.clone(),
                 },
-                Event::Selected(sql.to_string()),
+                Event::Selected(sql),
             ),
-            Some(Verb::Insert) => match TSQL.parse_insert_literal(sql) {
+            Some(Verb::Insert) => match TSQL.parse_insert_literal(&sql) {
                 Some((table, column, value)) => {
                     let origin =
                         format!("mssql://{}/{}/{table}/{column}", self.peer, self.database());
@@ -283,17 +279,17 @@ impl Session {
                         number: SYNTAX_ERROR,
                         message: "only INSERT INTO t (c) VALUES (...) is served here".to_string(),
                     },
-                    Event::Executed(sql.to_string()),
+                    Event::Executed(sql),
                 ),
             },
-            _ => (Answer::Complete(0), Event::Executed(sql.to_string())),
+            _ => (Answer::Complete(0), Event::Executed(sql)),
         }
     }
 
     fn write_answer(&mut self, answer: &Answer) -> Result<()> {
         let tokens = match answer {
             Answer::Rows { columns, rows } => {
-                let mut tokens = Vec::with_capacity(rows.len() + 2);
+                let mut tokens = Vec::with_capacity(rows.len().saturating_add(2));
                 tokens.push(Token::ColMetadata(
                     columns.iter().map(Column::text).collect(),
                 ));
@@ -355,7 +351,7 @@ mod tests {
             let login = Login::new("anyone", "whatever");
             let mut client = Client::connect(&address, "orders", &login, timeout).expect("login");
             assert_eq!(client.execute("TRUNCATE TABLE inbox").expect("truncate"), 0);
-            let stray = packets(PRELOGIN, &[], DEFAULT_PACKET_SIZE);
+            let stray = packets(PRELOGIN, &[], DEFAULT_PACKET_SIZE).expect("packets");
             let mut raw = client.writer.try_clone().expect("clone");
             raw.write_all(&stray).expect("write");
             client.close().expect("close");

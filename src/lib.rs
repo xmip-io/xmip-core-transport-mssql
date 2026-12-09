@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// A wire parser: what a Party sends is read with checked arithmetic and
+// checked indexing (learn-rust-design.md rule 13).
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive as rows. One row is one Stream: the last column of
 //! a configured query is what Xmip carries, the first column is where it
@@ -226,14 +229,17 @@ mod tests {
     fn verdicts(arrived: Vec<Arrived>) -> Result<Vec<Taken>> {
         let mut taken = Vec::new();
         for (index, one) in arrived.into_iter().enumerate() {
-            assert!(one.defers());
+            if !one.defers() {
+                return Err(protocol_error("a row that does not defer its verdict"));
+            }
             if index > 0 {
                 taken.push(one.taken()?);
                 continue;
             }
             let (origin, mut body, acknowledgement) = one.into_parts();
             let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut body, &mut bytes).expect("reading");
+            std::io::Read::read_to_end(&mut body, &mut bytes)
+                .map_err(|error| transport::error::classify("reading a row", &error))?;
             acknowledgement.acknowledge(transport::Verdict::Failed)?;
             taken.push(Taken::new(origin, bytes));
         }
@@ -330,8 +336,9 @@ mod tests {
             event,
             Event::Selected("SELECT id, kind, payload FROM inbox ORDER BY id".into())
         );
-        assert!(
-            session.next_event().expect("ended").is_none(),
+        assert_matches!(
+            session.next_event().expect("ended"),
+            None,
             "a verdict, refused or accepted, says nothing to the database"
         );
         let mut session = accept_one(&far_end, &listener)
@@ -529,7 +536,7 @@ mod tests {
     fn the_loopback_returns_the_edge_payloads_whole() {
         let pair = MssqlTransport::loopback();
         for (name, payload) in edge_payloads() {
-            assert!(pair.refuses(&payload).is_none(), "{name}");
+            assert_matches!(pair.refuses(&payload), None, "{name}");
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
@@ -540,12 +547,12 @@ mod tests {
         use transport::secured::Kept;
         let password = Kept::drawn();
         let kept = std::sync::Arc::new(Kept::default());
-        kept.set("partner-x.sql", xcore::SecretKind::Password, &password);
+        kept.set("own.mssql", xcore::SecretKind::Password, &password);
         let far_end = MssqlTransport::new("127.0.0.1:0", "orders", "xmip")
             .with_password(password)
             .timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let presenting = kept.presenting("partner-x.sql");
+        let presenting = kept.presenting("own.mssql");
         let sender = std::thread::spawn(move || {
             MssqlTransport::new(address, "orders", "xmip")
                 .timing_out_after(secs(2))

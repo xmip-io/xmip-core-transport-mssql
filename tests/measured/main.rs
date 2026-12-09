@@ -28,21 +28,24 @@ fn secs(n: u64) -> Duration {
 }
 
 /// The far end and the near end that logs in to it, both as `xmip`.
-fn ends() -> (MssqlTransport, std::net::TcpListener, MssqlTransport) {
+///
+/// # Errors
+/// Where the far end could not bind.
+fn ends() -> transport::error::Result<(MssqlTransport, std::net::TcpListener, MssqlTransport)> {
     let far_end = MssqlTransport::new("127.0.0.1:0", "orders", "xmip")
         .with_password("secret")
         .timing_out_after(secs(5));
-    let (listener, address) = far_end.bind().expect("binding");
+    let (listener, address) = far_end.bind()?;
     let near = MssqlTransport::new(address, "orders", "xmip")
         .with_password("secret")
         .timing_out_after(secs(5));
-    (far_end, listener, near)
+    Ok((far_end, listener, near))
 }
 
 #[test]
 fn a_thousand_inserts_take_a_millisecond_each_at_most() {
     const SENDS: usize = 1000;
-    let (far_end, listener, near) = ends();
+    let (far_end, listener, near) = ends().expect("binding");
     let sender = std::thread::spawn(move || {
         let mut rounds = Rounds::crossing(WAKES);
         for n in 0..SENDS {
@@ -62,7 +65,7 @@ fn a_thousand_inserts_take_a_millisecond_each_at_most() {
 #[test]
 fn a_thousand_receives_take_a_millisecond_a_query_at_most() {
     const RECEIVES: usize = 1000;
-    let (far_end, listener, near) = ends();
+    let (far_end, listener, near) = ends().expect("binding");
     let receiver = std::thread::spawn(move || {
         let mut rounds = Rounds::crossing(WAKES);
         for _ in 0..RECEIVES {

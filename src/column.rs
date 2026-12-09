@@ -12,7 +12,7 @@ use codec::cursor::Cursor;
 use codec::unicode::Form;
 use codec::writer::ByteWriter;
 use sql::TSQL;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
 
 /// A nullable integer of one, two, four or eight bytes.
 const INTN: u8 = 0x26;
@@ -133,14 +133,16 @@ pub fn read_type_info(cursor: &mut Cursor<'_>) -> Result<ColumnType> {
 
 /// `value` as one cell of `kind` in a row. A fixed-width type has no
 /// null, so `None` is written as zero there.
-pub fn write_value(out: &mut Vec<u8>, kind: ColumnType, value: Option<&str>) {
+///
+/// # Errors
+/// A `(MAX)` value longer than its eight-byte total counts.
+pub fn write_value(out: &mut Vec<u8>, kind: ColumnType, value: Option<&str>) -> Result<()> {
     match kind {
         ColumnType::IntN(width) => match value {
             None => out.push(0),
             Some(text) => {
                 out.push(width);
-                let width = usize::from(width).min(8);
-                out.extend_from_slice(&integer(text).to_le_bytes()[..width]);
+                out.extend(integer(text).to_le_bytes().iter().take(usize::from(width)));
             }
         },
         ColumnType::Int => {
@@ -156,9 +158,9 @@ pub fn write_value(out: &mut Vec<u8>, kind: ColumnType, value: Option<&str>) {
             Some(_) => out.extend_from_slice(&[1, u8::from(truthy(value))]),
         },
         ColumnType::NVarChar(max) => {
-            write_bytes(out, max, value.map(codec::utf16::encode).as_deref());
+            write_bytes(out, max, value.map(codec::utf16::encode).as_deref())?;
         }
-        ColumnType::VarChar(max) => write_bytes(out, max, value.map(str::as_bytes)),
+        ColumnType::VarChar(max) => write_bytes(out, max, value.map(str::as_bytes))?,
         ColumnType::VarBinary(max) => {
             // A cell in the `0x` form is its bytes; other text converts to
             // its UTF-8 bytes, as `CONVERT(varbinary, …)` converts it.
@@ -166,9 +168,10 @@ pub fn write_value(out: &mut Vec<u8>, kind: ColumnType, value: Option<&str>) {
                 TSQL.bytes_of(text)
                     .unwrap_or_else(|| text.as_bytes().to_vec())
             });
-            write_bytes(out, max, bytes.as_deref());
+            write_bytes(out, max, bytes.as_deref())?;
         }
     }
+    Ok(())
 }
 
 /// One cell of `kind` as text, or `None` where it is null.
@@ -208,7 +211,7 @@ pub fn read_value(cursor: &mut Cursor<'_>, kind: ColumnType) -> Result<Option<St
 /// `(MAX)`, a u16 length with [`MAX`] for null otherwise. A ceiling, not a
 /// framing fault: a value past what the length says short of [`MAX`] is
 /// cut to it, so the length and the bytes agree.
-fn write_bytes(out: &mut Vec<u8>, max: u16, bytes: Option<&[u8]>) {
+fn write_bytes(out: &mut Vec<u8>, max: u16, bytes: Option<&[u8]>) -> Result<()> {
     if max == MAX {
         return write_plp(out, bytes);
     }
@@ -218,9 +221,11 @@ fn write_bytes(out: &mut Vec<u8>, max: u16, bytes: Option<&[u8]>) {
         }
         Some(bytes) => {
             let length = u16::try_from(bytes.len()).unwrap_or(MAX - 1);
-            out.u16_le(length).bytes(&bytes[..usize::from(length)]);
+            let kept = bytes.get(..usize::from(length)).unwrap_or(bytes);
+            out.u16_le(length).bytes(kept);
         }
     }
+    Ok(())
 }
 
 fn read_bytes(cursor: &mut Cursor<'_>, max: u16) -> Result<Option<Vec<u8>>> {
@@ -236,18 +241,34 @@ fn read_bytes(cursor: &mut Cursor<'_>, max: u16) -> Result<Option<Vec<u8>>> {
 
 /// `bytes` partially length-prefixed: the total, then chunks each behind
 /// a u32 length, then a zero.
-fn write_plp(out: &mut Vec<u8>, bytes: Option<&[u8]>) {
+///
+/// # Errors
+/// A total or a chunk past what its length counts; never in practice,
+/// for a chunk is cut to `u16::MAX` bytes.
+fn write_plp(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> Result<()> {
     let Some(bytes) = bytes else {
         out.u64_le(PLP_NULL);
-        return;
+        return Ok(());
     };
-    out.u64_le(bytes.len() as u64);
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the number did not fit, as the message does"
+    )]
+    let total = u64::try_from(bytes.len())
+        .map_err(|_| TransportError::permanent("a value past what its eight-byte total counts"))?;
+    out.u64_le(total);
     for chunk in bytes.chunks(usize::from(u16::MAX)) {
-        let length = u32::try_from(chunk.len())
-            .expect("a chunk should be at most u16::MAX bytes, as chunks cuts it");
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "a TryFromIntError says only that the number did not fit, as the message does"
+        )]
+        let length = u32::try_from(chunk.len()).map_err(|_| {
+            TransportError::permanent("a chunk past what its four-byte length counts")
+        })?;
         out.u32_le(length).bytes(chunk);
     }
     out.u32_le(0);
+    Ok(())
 }
 
 /// The bytes a partially-length-prefixed value carries, or `None`.
@@ -265,7 +286,12 @@ fn read_plp(cursor: &mut Cursor<'_>) -> Result<Option<Vec<u8>>> {
         if chunk == 0 {
             break;
         }
-        let length = usize::try_from(chunk).map_err(|_| protocol_error("a chunk too long"))?;
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "a TryFromIntError says only that the number did not fit, as the message does"
+        )]
+        let length = usize::try_from(chunk)
+            .map_err(|_| protocol_error("a chunk past what this machine addresses"))?;
         out.extend_from_slice(cursor.take(length)?);
     }
     if total != PLP_UNKNOWN && total != out.len() as u64 {
@@ -285,11 +311,12 @@ fn truthy(text: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn round_trip(kind: ColumnType, value: Option<&str>) -> Option<String> {
         let mut out = Vec::new();
         write_type_info(&mut out, kind);
-        write_value(&mut out, kind, value);
+        write_value(&mut out, kind, value).expect("written");
         let mut cursor = Cursor::new(&out);
         assert_eq!(read_type_info(&mut cursor).expect("type"), kind);
         let read = read_value(&mut cursor, kind).expect("value");
@@ -369,19 +396,22 @@ mod tests {
     fn what_this_crate_does_not_read_is_refused_by_name() {
         let error = read_type_info(&mut Cursor::new(&[0x2A, 7])).expect_err("datetime2");
         assert!(error.message.contains("0x2a"));
-        assert!(read_value(&mut Cursor::new(&[3, 0, 0, 0]), ColumnType::IntN(3)).is_err());
+        assert_matches!(
+            read_value(&mut Cursor::new(&[3, 0, 0, 0]), ColumnType::IntN(3)),
+            Err(_)
+        );
         let mut plp = Vec::new();
         plp.extend_from_slice(&5u64.to_le_bytes());
         plp.extend_from_slice(&2u32.to_le_bytes());
         plp.extend_from_slice(b"ab");
         plp.extend_from_slice(&0u32.to_le_bytes());
-        assert!(read_plp(&mut Cursor::new(&plp)).is_err(), "does not add up");
+        assert_matches!(read_plp(&mut Cursor::new(&plp)), Err(_), "does not add up");
         plp[..8].copy_from_slice(&PLP_UNKNOWN.to_le_bytes());
         assert_eq!(
             read_plp(&mut Cursor::new(&plp)).expect("unknown total"),
             Some(b"ab".to_vec())
         );
         let short = [1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, b'a'];
-        assert!(read_plp(&mut Cursor::new(&short)).is_err(), "breaks off");
+        assert_matches!(read_plp(&mut Cursor::new(&short)), Err(_), "breaks off");
     }
 }

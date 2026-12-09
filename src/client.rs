@@ -274,18 +274,22 @@ mod tests {
             .expect("encoded");
             let no_ack = crate::token::encode_tokens(&[Token::Done { status: 0, rows: 0 }])
                 .expect("encoded");
+            let framed = |kind, payload: &[u8]| {
+                crate::wire::packets(kind, payload, DEFAULT_PACKET_SIZE).expect("packets")
+            };
+            let unacknowledged = framed(TABULAR_RESULT, &no_ack);
             for answer in [
-                crate::wire::packets(TABULAR_RESULT, &demand, DEFAULT_PACKET_SIZE),
-                crate::wire::packets(SQL_BATCH, &demand, DEFAULT_PACKET_SIZE),
+                framed(TABULAR_RESULT, &demand),
+                framed(SQL_BATCH, &demand),
                 b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(),
-                crate::wire::packets(TABULAR_RESULT, &no_ack, DEFAULT_PACKET_SIZE),
+                unacknowledged.clone(),
             ] {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut sink = [0u8; 1024];
                 std::io::Read::read(&mut stream, &mut sink).expect("the pre-login");
-                if answer == crate::wire::packets(TABULAR_RESULT, &no_ack, DEFAULT_PACKET_SIZE) {
+                if answer == unacknowledged {
                     let agreed = encode_prelogin(&Prelogin::default()).expect("encoded");
-                    let packet = crate::wire::packets(TABULAR_RESULT, &agreed, DEFAULT_PACKET_SIZE);
+                    let packet = framed(TABULAR_RESULT, &agreed);
                     std::io::Write::write_all(&mut stream, &packet).expect("write");
                     std::io::Read::read(&mut stream, &mut sink).expect("the login");
                 }
