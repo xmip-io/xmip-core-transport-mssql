@@ -187,10 +187,11 @@ mod tests {
     use super::*;
     use codec::unicode::Form;
     use std::assert_matches;
+    use transport::arrived::first_failed;
     use transport::error::TransportError;
     use transport::payload::edge_payloads;
     use transport::sql::{Column, DEFAULT_QUERY};
-    use transport::{Arrived, Configured, Directions, Loopback, Transport};
+    use transport::{Configured, Directions, Loopback, Transport};
     use xcore::settings::Applies;
 
     fn secs(n: u64) -> Duration {
@@ -228,27 +229,6 @@ mod tests {
             panic!("database is required");
         };
         assert!(refused.message.contains("\"database\""), "{refused}");
-    }
-
-    /// The first of `arrived` read and refused, the rest taken.
-    fn verdicts(arrived: Vec<Arrived>) -> Result<Vec<Taken>> {
-        let mut taken = Vec::new();
-        for (index, one) in arrived.into_iter().enumerate() {
-            if !one.defers() {
-                return Err(protocol_error("a row that does not defer its verdict"));
-            }
-            if index > 0 {
-                taken.push(one.taken()?);
-                continue;
-            }
-            let (origin, mut body, acknowledgement) = one.into_parts();
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut body, &mut bytes)
-                .map_err(|error| transport::error::classify("reading a row", &error))?;
-            acknowledgement.acknowledge(transport::Verdict::Failed)?;
-            taken.push(Taken::new(origin, bytes));
-        }
-        Ok(taken)
     }
 
     #[test]
@@ -317,13 +297,13 @@ mod tests {
                     .with_query("SELECT id, kind, payload FROM inbox ORDER BY id")
                     .timing_out_after(secs(2))
             };
-            let bytes = near().receive().and_then(verdicts);
+            let bytes = near().receive().and_then(first_failed);
             (
                 bytes,
                 near()
                     .holding(Column::Text(Form::Utf16Le))
                     .receive()
-                    .and_then(verdicts),
+                    .and_then(first_failed),
             )
         });
         let rows: [&[Option<&str>]; 2] = [

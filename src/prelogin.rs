@@ -10,7 +10,7 @@
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, TransportError, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 /// The sender's version: four bytes of version, two of sub-build.
 pub const VERSION: u8 = 0x00;
@@ -60,14 +60,8 @@ impl Default for Prelogin {
 ///
 /// # Errors
 /// An instance name past what an option's two-byte offset and length say.
-#[expect(
-    clippy::map_err_ignore,
-    reason = "a TryFromIntError says only that the number did not fit, as the message does"
-)]
 pub fn encode_prelogin(prelogin: &Prelogin) -> Result<Vec<u8>> {
-    let unframed = || {
-        TransportError::permanent("a pre-login option past what its two-byte offset and length say")
-    };
+    let unframed = "a pre-login option past what its two-byte offset and length say";
     let mut instance = Vec::with_capacity(prelogin.instance.len().saturating_add(1));
     instance.extend_from_slice(prelogin.instance.as_bytes());
     instance.push(0);
@@ -89,8 +83,8 @@ pub fn encode_prelogin(prelogin: &Prelogin) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(whole);
     let mut offset = base;
     for (token, bytes) in options {
-        let at = u16::try_from(offset).map_err(|_| unframed())?;
-        let length = u16::try_from(bytes.len()).map_err(|_| unframed())?;
+        let at = fitting(offset, unframed)?;
+        let length = fitting(bytes.len(), unframed)?;
         out.byte(token).u16_be(at).u16_be(length);
         offset = offset.saturating_add(bytes.len());
     }

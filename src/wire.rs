@@ -13,7 +13,7 @@ use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::MAX_BODY;
 use net::ceiling;
-use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::error::{Result, classify, fitting, protocol_error};
 
 /// A SQL batch, from the client.
 pub const SQL_BATCH: u8 = 0x01;
@@ -42,12 +42,10 @@ pub const MAX_PACKET_SIZE: u16 = 32767;
 /// A payload past what the header's two-byte length counts, which
 /// [`packets`] never hands in.
 fn packet(out: &mut Vec<u8>, kind: u8, status: u8, payload: &[u8], id: u8) -> Result<()> {
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, as the message does"
-    )]
-    let length = u16::try_from(payload.len().saturating_add(HEADER_LENGTH))
-        .map_err(|_| TransportError::permanent("a packet past what its two-byte length counts"))?;
+    let length = fitting(
+        payload.len().saturating_add(HEADER_LENGTH),
+        "a packet past what its two-byte length counts",
+    )?;
     out.byte(kind)
         .byte(status)
         .u16_be(length)

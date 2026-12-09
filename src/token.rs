@@ -8,7 +8,7 @@
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, TransportError, protocol_error};
+use transport::error::{Result, TransportError, fitting, protocol_error};
 
 use crate::column::{Column, read_type_info, read_value, write_type_info, write_value};
 use crate::wire::{Tds, TdsWrite};
@@ -188,16 +188,10 @@ pub fn encode_tokens(tokens: &[Token]) -> Result<Vec<u8>> {
 /// # Errors
 /// A body longer than the length says.
 fn push_with_length(out: &mut Vec<u8>, token: u8, body: &[u8]) -> Result<()> {
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, as the message does"
-    )]
-    let length = u16::try_from(body.len()).map_err(|_| {
-        TransportError::permanent(format!(
-            "a token body of {} bytes, more than its two-byte length says",
-            body.len()
-        ))
-    })?;
+    let length = fitting(
+        body.len(),
+        "a token body longer than its two-byte length says",
+    )?;
     out.byte(token).u16_le(length).bytes(body);
     Ok(())
 }

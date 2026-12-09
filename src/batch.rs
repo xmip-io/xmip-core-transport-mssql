@@ -8,7 +8,7 @@
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 /// The transaction-descriptor header, the one every batch carries.
 const TRANSACTION_HEADER: u16 = 0x0002;
@@ -41,12 +41,7 @@ pub fn read_batch(body: &[u8]) -> Result<String> {
     let rest = total
         .checked_sub(4)
         .ok_or_else(|| protocol_error("a headers length under four"))?;
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, as the message does"
-    )]
-    let rest = usize::try_from(rest)
-        .map_err(|_| protocol_error("a headers length past what this machine addresses"))?;
+    let rest = fitting(rest, "a headers length past what this machine addresses")?;
     cursor
         .skip(rest)
         .map_err(|error| protocol_error(format!("headers that run past the batch: {error}")))?;

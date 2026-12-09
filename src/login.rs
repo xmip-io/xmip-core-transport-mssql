@@ -12,7 +12,7 @@
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use transport::Login;
-use transport::error::{Result, TransportError, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 use crate::wire::DEFAULT_PACKET_SIZE;
 
@@ -71,13 +71,8 @@ fn reveal(obscured: &[u8]) -> Vec<u8> {
 /// # Errors
 /// A field longer than its two-byte character count says, or fields that
 /// run past what a two-byte offset reaches.
-#[expect(
-    clippy::map_err_ignore,
-    reason = "a TryFromIntError says only that the number did not fit, as the message does"
-)]
 pub fn encode_login7(login: &Login7) -> Result<Vec<u8>> {
-    let unframed =
-        || TransportError::permanent("a login field past what its two-byte offset and count say");
+    let unframed = "a login field past what its two-byte offset and count say";
     let password = obscure(&codec::utf16::encode(&login.login.password));
     let fields: [Vec<u8>; FIELDS] = [
         codec::utf16::encode(&login.hostname),
@@ -97,14 +92,13 @@ pub fn encode_login7(login: &Login7) -> Result<Vec<u8>> {
             .fold(0usize, |whole, field| whole.saturating_add(field.len())),
     );
     for field in &fields {
-        let offset =
-            u16::try_from(FIXED_LENGTH.saturating_add(tail.len())).map_err(|_| unframed())?;
-        let chars = u16::try_from(field.len() / 2).map_err(|_| unframed())?;
+        let offset = fitting(FIXED_LENGTH.saturating_add(tail.len()), unframed)?;
+        let chars = fitting(field.len() / 2, unframed)?;
         table.u16_le(offset).u16_le(chars);
         tail.extend_from_slice(field);
     }
     // The whole message is the fixed part and the tail: where `end` points.
-    let end = u16::try_from(FIXED_LENGTH.saturating_add(tail.len())).map_err(|_| unframed())?;
+    let end: u16 = fitting(FIXED_LENGTH.saturating_add(tail.len()), unframed)?;
     let mut out = Vec::with_capacity(usize::from(end));
     out.u32_le(u32::from(end))
         .u32_le(TDS_7_4)

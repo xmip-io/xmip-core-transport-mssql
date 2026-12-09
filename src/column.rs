@@ -12,7 +12,7 @@ use codec::cursor::Cursor;
 use codec::unicode::Form;
 use codec::writer::ByteWriter;
 use sql::TSQL;
-use transport::error::{Result, TransportError, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 /// A nullable integer of one, two, four or eight bytes.
 const INTN: u8 = 0x26;
@@ -250,21 +250,10 @@ fn write_plp(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> Result<()> {
         out.u64_le(PLP_NULL);
         return Ok(());
     };
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, as the message does"
-    )]
-    let total = u64::try_from(bytes.len())
-        .map_err(|_| TransportError::permanent("a value past what its eight-byte total counts"))?;
+    let total = fitting(bytes.len(), "a value past what its eight-byte total counts")?;
     out.u64_le(total);
     for chunk in bytes.chunks(usize::from(u16::MAX)) {
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a TryFromIntError says only that the number did not fit, as the message does"
-        )]
-        let length = u32::try_from(chunk.len()).map_err(|_| {
-            TransportError::permanent("a chunk past what its four-byte length counts")
-        })?;
+        let length = fitting(chunk.len(), "a chunk past what its four-byte length counts")?;
         out.u32_le(length).bytes(chunk);
     }
     out.u32_le(0);
@@ -286,12 +275,7 @@ fn read_plp(cursor: &mut Cursor<'_>) -> Result<Option<Vec<u8>>> {
         if chunk == 0 {
             break;
         }
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a TryFromIntError says only that the number did not fit, as the message does"
-        )]
-        let length = usize::try_from(chunk)
-            .map_err(|_| protocol_error("a chunk past what this machine addresses"))?;
+        let length = fitting(chunk, "a chunk past what this machine addresses")?;
         out.extend_from_slice(cursor.take(length)?);
     }
     if total != PLP_UNKNOWN && total != out.len() as u64 {
