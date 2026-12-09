@@ -191,14 +191,14 @@ mod tests {
 
     #[test]
     fn mssql_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(MssqlTransport::SETTINGS.problems(), [] as [String; 0]);
-        let given = [
-            ("database".to_string(), Given::Text("orders".to_string())),
-            ("user".to_string(), Given::Text("integration".to_string())),
-            ("timeout".to_string(), Given::Text("30s".to_string())),
+        use xcore::settings::given;
+        MssqlTransport::SETTINGS.assert_sound();
+        let settings = [
+            given("database", "orders"),
+            given("user", "integration"),
+            given("timeout", "30s"),
         ];
-        let built = MssqlTransport::open("sql:1433", Applies::Receive, &given).expect("built");
+        let built = MssqlTransport::open("sql:1433", Applies::Receive, &settings).expect("built");
         assert_eq!(built.server(), "sql:1433");
         assert_eq!(
             (built.database(), built.login().user.as_str()),
@@ -211,12 +211,12 @@ mod tests {
             "the password is the secret's"
         );
         assert_eq!(built.column(), Column::Binary, "bytes unless declared");
-        let mut texts = given.to_vec();
-        texts.push(("column".to_string(), Given::Text("text".to_string())));
-        texts.push(("encoding".to_string(), Given::Text("utf-32be".to_string())));
+        let mut texts = settings.to_vec();
+        texts.push(given("column", "text"));
+        texts.push(given("encoding", "utf-32be"));
         let built = MssqlTransport::open("sql:1433", Applies::Send, &texts).expect("text");
         assert_eq!(built.column(), Column::Text(Form::Utf32Be));
-        let Err(refused) = MssqlTransport::open("sql:1433", Applies::Send, &given[1..]) else {
+        let Err(refused) = MssqlTransport::open("sql:1433", Applies::Send, &settings[1..]) else {
             panic!("database is required");
         };
         assert!(refused.message.contains("\"database\""), "{refused}");
