@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 // A wire parser: what a Party sends is read with checked arithmetic and
 // checked indexing (learn-rust-design.md rule 13).
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as rows. One row is one Stream: the last column of
 //! a configured query is what Xmip carries, the first column is where it
