@@ -8,7 +8,7 @@
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, TransportError, fitting, protocol_error};
 
 use crate::column::{Column, read_type_info, read_value, write_type_info, write_value};
 use crate::wire::{Tds, TdsWrite};
@@ -114,8 +114,11 @@ pub enum Token {
 }
 
 /// `tokens` as one payload. A row is written by the metadata before it.
-#[must_use]
-pub fn encode_tokens(tokens: &[Token]) -> Vec<u8> {
+///
+/// # Errors
+/// A token body longer than its two-byte length says, more columns than
+/// COLMETADATA counts, or a cell longer than its length counts.
+pub fn encode_tokens(tokens: &[Token]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut columns: Vec<Column> = Vec::new();
     for token in tokens {
@@ -123,23 +126,31 @@ pub fn encode_tokens(tokens: &[Token]) -> Vec<u8> {
             Token::EnvChange { kind, new, old } => {
                 let mut body = vec![*kind];
                 body.b_varchar(new).b_varchar(old);
-                push_with_length(&mut out, ENVCHANGE, &body);
+                push_with_length(&mut out, ENVCHANGE, &body)?;
             }
-            Token::Info(message) => push_with_length(&mut out, INFO, &message_body(message)),
-            Token::Error(message) => push_with_length(&mut out, ERROR, &message_body(message)),
+            Token::Info(message) => push_with_length(&mut out, INFO, &message_body(message))?,
+            Token::Error(message) => push_with_length(&mut out, ERROR, &message_body(message))?,
             Token::LoginAck { version, program } => {
                 let mut body = vec![1u8]; // the SQL_TSQL interface
                 body.u32_be(*version)
                     .b_varchar(program)
                     .bytes(&[16, 0, 0, 0]); // the program's version
-                push_with_length(&mut out, LOGINACK, &body);
+                push_with_length(&mut out, LOGINACK, &body)?;
             }
             Token::ColMetadata(declared) => {
                 out.push(COLMETADATA);
                 if declared.is_empty() {
                     out.u16_le(NO_COLUMNS);
                 } else {
-                    let count = u16::try_from(declared.len()).unwrap_or(u16::MAX - 1);
+                    let count = u16::try_from(declared.len())
+                        .ok()
+                        .filter(|count| *count != NO_COLUMNS)
+                        .ok_or_else(|| {
+                            TransportError::permanent(format!(
+                                "{} columns, more than COLMETADATA counts",
+                                declared.len()
+                            ))
+                        })?;
                     out.u16_le(count);
                     for column in declared {
                         out.u32_le(0) // user type
@@ -153,7 +164,7 @@ pub fn encode_tokens(tokens: &[Token]) -> Vec<u8> {
             Token::Row(values) => {
                 out.push(ROW);
                 for (column, value) in columns.iter().zip(values) {
-                    write_value(&mut out, column.kind, value.as_deref());
+                    write_value(&mut out, column.kind, value.as_deref())?;
                 }
             }
             Token::Done { status, rows } => push_done(&mut out, DONE, *status, *rows),
@@ -165,17 +176,24 @@ pub fn encode_tokens(tokens: &[Token]) -> Vec<u8> {
             }
             Token::Order(numbers) => {
                 let body: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
-                push_with_length(&mut out, ORDER, &body);
+                push_with_length(&mut out, ORDER, &body)?;
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn push_with_length(out: &mut Vec<u8>, token: u8, body: &[u8]) {
-    out.byte(token)
-        .u16_le(u16::try_from(body.len()).unwrap_or(u16::MAX))
-        .bytes(body);
+/// `token`, its body's two-byte length, then `body`.
+///
+/// # Errors
+/// A body longer than the length says.
+fn push_with_length(out: &mut Vec<u8>, token: u8, body: &[u8]) -> Result<()> {
+    let length = fitting(
+        body.len(),
+        "a token body longer than its two-byte length says",
+    )?;
+    out.byte(token).u16_le(length).bytes(body);
+    Ok(())
 }
 
 fn push_done(out: &mut Vec<u8>, token: u8, status: u16, rows: u64) {
@@ -212,6 +230,7 @@ fn read_message(body: &[u8]) -> Result<Message> {
 
 /// Reads a payload's tokens in order, keeping the columns the last
 /// COLMETADATA declared so a ROW can be read by them.
+#[derive(Debug)]
 pub struct TokenStream<'a> {
     cursor: Cursor<'a>,
     columns: Vec<Column>,
@@ -286,9 +305,13 @@ impl<'a> TokenStream<'a> {
             }
             NBCROW => {
                 let bitmap = self.cursor.take(self.columns.len().div_ceil(8))?;
+                // Each byte holds eight columns, the lowest bit first.
+                let bits = bitmap
+                    .iter()
+                    .flat_map(|byte| [1u8, 2, 4, 8, 16, 32, 64, 128].map(|mask| byte & mask != 0));
                 let mut values = Vec::with_capacity(self.columns.len());
-                for (index, column) in self.columns.iter().enumerate() {
-                    if bitmap[index / 8] & (1 << (index % 8)) != 0 {
+                for (column, null) in self.columns.iter().zip(bits) {
+                    if null {
                         values.push(None);
                     } else {
                         values.push(read_value(&mut self.cursor, column.kind)?);
@@ -334,6 +357,7 @@ impl<'a> TokenStream<'a> {
 mod tests {
     use super::*;
     use crate::column::{ColumnType, MAX};
+    use std::assert_matches;
 
     #[test]
     fn every_token_round_trips() {
@@ -381,7 +405,7 @@ mod tests {
                 rows: 0,
             },
         ];
-        let bytes = encode_tokens(&tokens);
+        let bytes = encode_tokens(&tokens).expect("encoded");
         let mut stream = TokenStream::new(&bytes);
         let mut read = Vec::new();
         while let Some(token) = stream.next_token().expect("read") {
@@ -396,7 +420,8 @@ mod tests {
         let mut bytes = encode_tokens(&[Token::ColMetadata(vec![
             Column::new("id", ColumnType::Int),
             Column::text("payload"),
-        ])]);
+        ])])
+        .expect("encoded");
         bytes.push(NBCROW);
         bytes.push(0b10); // the second column is null
         bytes.extend_from_slice(&7i32.to_le_bytes());
@@ -406,22 +431,27 @@ mod tests {
             stream.next_token().expect("row"),
             Some(Token::Row(vec![Some("7".into()), None]))
         );
-        assert!(stream.next_token().expect("end").is_none());
+        assert_matches!(stream.next_token().expect("end"), None);
     }
 
     #[test]
     fn what_is_not_a_token_is_refused() {
-        assert!(TokenStream::new(&[0x00]).next_token().is_err(), "unknown");
-        assert!(
-            TokenStream::new(&[ERROR, 40, 0, 1]).next_token().is_err(),
+        assert_matches!(TokenStream::new(&[0x00]).next_token(), Err(_), "unknown");
+        assert_matches!(
+            TokenStream::new(&[ERROR, 40, 0, 1]).next_token(),
+            Err(_),
             "breaks off"
         );
-        assert!(
-            TokenStream::new(&[DONE, 0, 0]).next_token().is_err(),
+        assert_matches!(
+            TokenStream::new(&[DONE, 0, 0]).next_token(),
+            Err(_),
             "short"
         );
-        let empty = encode_tokens(&[Token::ColMetadata(Vec::new())]);
-        assert_eq!(&empty[1..], &[0xFF, 0xFF]);
+        let empty = encode_tokens(&[Token::ColMetadata(Vec::new())]).expect("encoded");
+        assert_eq!(empty, [COLMETADATA, 0xFF, 0xFF]);
+        let long = Token::Error(Message::new(1, 16, "x".repeat(40_000)));
+        let refused = encode_tokens(&[long]).expect_err("past its length");
+        assert!(refused.message.contains("two-byte length"), "{refused}");
         assert_eq!(
             TokenStream::new(&empty).next_token().expect("read"),
             Some(Token::ColMetadata(Vec::new()))

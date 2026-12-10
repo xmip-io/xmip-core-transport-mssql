@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A wire parser: what a Party sends is read with checked arithmetic and
+// checked indexing (learn-rust-design.md rule 13).
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as rows. One row is one Stream: the last column of
 //! a configured query is what Xmip carries, the first column is where it
@@ -86,11 +92,13 @@ use std::time::Duration;
 #[cfg(feature = "default")]
 pub use client::{Client, QueryResult};
 #[cfg(feature = "default")]
-pub use session::{Answer, Event, Session};
+pub use session::{Answer, Refused, Session};
 #[cfg(feature = "default")]
 use sql::{Dialect, TSQL};
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
+#[cfg(feature = "default")]
+pub use transport::sql::Event;
 #[cfg(feature = "default")]
 use transport::sql::{Probe, Rows, SqlTransport, Wire};
 #[cfg(feature = "default")]
@@ -179,10 +187,11 @@ mod tests {
     use super::*;
     use codec::unicode::Form;
     use std::assert_matches;
+    use transport::arrived::first_failed;
     use transport::error::TransportError;
     use transport::payload::edge_payloads;
     use transport::sql::{Column, DEFAULT_QUERY};
-    use transport::{Arrived, Configured, Directions, Loopback, Transport};
+    use transport::{Configured, Directions, Loopback, Transport};
     use xcore::settings::Applies;
 
     fn secs(n: u64) -> Duration {
@@ -220,24 +229,6 @@ mod tests {
             panic!("database is required");
         };
         assert!(refused.message.contains("\"database\""), "{refused}");
-    }
-
-    /// The first of `arrived` read and refused, the rest taken.
-    fn verdicts(arrived: Vec<Arrived>) -> Result<Vec<Taken>> {
-        let mut taken = Vec::new();
-        for (index, one) in arrived.into_iter().enumerate() {
-            assert!(one.defers());
-            if index > 0 {
-                taken.push(one.taken()?);
-                continue;
-            }
-            let (origin, mut body, acknowledgement) = one.into_parts();
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut body, &mut bytes).expect("reading");
-            acknowledgement.acknowledge(transport::Verdict::Failed)?;
-            taken.push(Taken::new(origin, bytes));
-        }
-        Ok(taken)
     }
 
     #[test]
@@ -306,13 +297,13 @@ mod tests {
                     .with_query("SELECT id, kind, payload FROM inbox ORDER BY id")
                     .timing_out_after(secs(2))
             };
-            let bytes = near().receive().and_then(verdicts);
+            let bytes = near().receive().and_then(first_failed);
             (
                 bytes,
                 near()
                     .holding(Column::Text(Form::Utf16Le))
                     .receive()
-                    .and_then(verdicts),
+                    .and_then(first_failed),
             )
         });
         let rows: [&[Option<&str>]; 2] = [
@@ -330,8 +321,9 @@ mod tests {
             event,
             Event::Selected("SELECT id, kind, payload FROM inbox ORDER BY id".into())
         );
-        assert!(
-            session.next_event().expect("ended").is_none(),
+        assert_matches!(
+            session.next_event().expect("ended"),
+            None,
             "a verdict, refused or accepted, says nothing to the database"
         );
         let mut session = accept_one(&far_end, &listener)
@@ -397,9 +389,7 @@ mod tests {
             [0xff, 0xfe],
             "a binary column, so the binary literal"
         );
-        let error = accept_one(&far_end, &listener)
-            .err()
-            .expect("wrong password");
+        let error = accept_one(&far_end, &listener).expect_err("wrong password");
         assert!(error.message.contains("Login failed"));
         let (bad_target, refused) = sender.join().expect("thread").expect("sending");
         assert!(!bad_target.expect_err("not a column").retryable);
@@ -501,9 +491,11 @@ mod tests {
         let mut session = accept_one(&far_end, &listener)
             .expect("accepting")
             .answering(|sql| {
-                sql.contains("[missing]").then(|| Answer::Error {
-                    number: 208,
-                    message: "Invalid object name 'missing'.".to_string(),
+                sql.contains("[missing]").then(|| {
+                    Answer::Error(Refused {
+                        number: 208,
+                        message: "Invalid object name 'missing'.".to_string(),
+                    })
                 })
             });
         let event = session.next_event().expect("batch").expect("one");
@@ -531,7 +523,7 @@ mod tests {
     fn the_loopback_returns_the_edge_payloads_whole() {
         let pair = MssqlTransport::loopback();
         for (name, payload) in edge_payloads() {
-            assert!(pair.refuses(&payload).is_none(), "{name}");
+            assert_matches!(pair.refuses(&payload), None, "{name}");
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
@@ -542,12 +534,12 @@ mod tests {
         use transport::secured::Kept;
         let password = Kept::drawn();
         let kept = std::sync::Arc::new(Kept::default());
-        kept.set("partner-x.sql", xcore::SecretKind::Password, &password);
+        kept.set("own.mssql", xcore::SecretKind::Password, &password);
         let far_end = MssqlTransport::new("127.0.0.1:0", "orders", "xmip")
             .with_password(password)
             .timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let presenting = kept.presenting("partner-x.sql");
+        let presenting = kept.presenting("own.mssql");
         let sender = std::thread::spawn(move || {
             MssqlTransport::new(address, "orders", "xmip")
                 .timing_out_after(secs(2))

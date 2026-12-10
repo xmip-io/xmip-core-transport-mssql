@@ -20,7 +20,9 @@ transport = { workspace = true }
 # transport::Configured (ADR-0064, amendment 2026-09-26).
 xcore = { workspace = true }
 # The estate's encoding primitives: the byte cursor and writer the fields
-# are read and written over.
+# are read and written over, UTF-16 for UCS-2 text, the Unicode forms a
+# text column holds, and the constant-time compare a far end checks a
+# password with.
 codec = { workspace = true, optional = true }
 # SQL: the T-SQL dialect this server speaks — its literals, its binary
 # form, the INSERT a send writes and a far end takes apart, and a

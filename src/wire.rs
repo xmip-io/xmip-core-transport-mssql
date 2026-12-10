@@ -13,7 +13,7 @@ use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::MAX_BODY;
 use net::ceiling;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, classify, fitting, protocol_error};
 
 /// A SQL batch, from the client.
 pub const SQL_BATCH: u8 = 0x01;
@@ -35,11 +35,17 @@ pub const MIN_PACKET_SIZE: u16 = 512;
 /// The largest, which is also what a length field can carry.
 pub const MAX_PACKET_SIZE: u16 = 32767;
 
-/// One packet: the header, then `payload`.
-#[must_use]
-pub fn packet(kind: u8, status: u8, payload: &[u8], id: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_LENGTH + payload.len());
-    let length = u16::try_from(HEADER_LENGTH + payload.len()).unwrap_or(u16::MAX);
+/// One packet, appended to `out`: the header, then `payload`, which
+/// [`packets`] cuts to what a packet holds.
+///
+/// # Errors
+/// A payload past what the header's two-byte length counts, which
+/// [`packets`] never hands in.
+fn packet(out: &mut Vec<u8>, kind: u8, status: u8, payload: &[u8], id: u8) -> Result<()> {
+    let length = fitting(
+        payload.len().saturating_add(HEADER_LENGTH),
+        "a packet past what its two-byte length counts",
+    )?;
     out.byte(kind)
         .byte(status)
         .u16_be(length)
@@ -47,27 +53,34 @@ pub fn packet(kind: u8, status: u8, payload: &[u8], id: u8) -> Vec<u8> {
         .byte(id)
         .byte(0) // window
         .bytes(payload);
-    out
+    Ok(())
 }
 
 /// `payload` as one message of `kind`, in packets of at most `packet_size`
 /// bytes header included, the last marked end-of-message.
-#[must_use]
-pub fn packets(kind: u8, payload: &[u8], packet_size: u16) -> Vec<u8> {
-    let room = usize::from(packet_size.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE)) - HEADER_LENGTH;
-    let chunks: Vec<&[u8]> = if payload.is_empty() {
-        vec![&[][..]]
-    } else {
-        payload.chunks(room).collect()
-    };
-    let last = chunks.len() - 1;
-    let mut out = Vec::with_capacity(payload.len() + HEADER_LENGTH * chunks.len());
-    for (index, chunk) in chunks.iter().enumerate() {
-        let status = if index == last { END_OF_MESSAGE } else { 0 };
-        let id = u8::try_from(index % 256).unwrap_or(0);
-        out.extend(packet(kind, status, chunk, id));
+///
+/// # Errors
+/// Never in practice: each packet is cut to what its length counts.
+pub fn packets(kind: u8, payload: &[u8], packet_size: u16) -> Result<Vec<u8>> {
+    let size = usize::from(packet_size.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE));
+    let room = size.saturating_sub(HEADER_LENGTH);
+    // The payload cut where it lies; an empty message is one empty packet.
+    let chunks = payload.chunks(room);
+    let headers = HEADER_LENGTH.saturating_mul(chunks.len().max(1));
+    let mut out = Vec::with_capacity(payload.len().saturating_add(headers));
+    let chunks = chunks.chain(payload.is_empty().then_some(payload));
+    // The packet id counts from zero and wraps after 255.
+    let ids = (0..=u8::MAX).cycle();
+    let mut numbered = chunks.zip(ids).peekable();
+    while let Some((chunk, id)) = numbered.next() {
+        let status = if numbered.peek().is_none() {
+            END_OF_MESSAGE
+        } else {
+            0
+        };
+        packet(&mut out, kind, status, chunk, id)?;
     }
-    out
+    Ok(out)
 }
 
 /// Write `payload` as one message of `kind`, split at `packet_size`.
@@ -81,7 +94,7 @@ pub fn write_message(
     packet_size: u16,
 ) -> Result<()> {
     writer
-        .write_all(&packets(kind, payload, packet_size))
+        .write_all(&packets(kind, payload, packet_size)?)
         .map_err(|e| classify("writing a message", &e))?;
     writer
         .flush()
@@ -144,11 +157,17 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>> {
         let body = length
             .checked_sub(HEADER_LENGTH)
             .ok_or_else(|| protocol_error("a packet shorter than its header"))?;
-        ceiling::within(payload.len() + body, MAX_BODY, "Xmip reads in one message")?;
         let at = payload.len();
-        payload.resize(at + body, 0);
+        let total = at
+            .checked_add(body)
+            .ok_or_else(|| protocol_error("a message past what this machine addresses"))?;
+        ceiling::within(total, MAX_BODY, "Xmip reads in one message")?;
+        payload.resize(total, 0);
+        let fresh = payload
+            .get_mut(at..)
+            .ok_or_else(|| protocol_error("a packet body past its message"))?;
         reader
-            .read_exact(&mut payload[at..])
+            .read_exact(fresh)
             .map_err(|e| classify("reading a packet body", &e))?;
         if header[1] & END_OF_MESSAGE != 0 {
             return Ok(kind.map(|k| (k, payload)));
@@ -182,7 +201,10 @@ pub trait Tds {
 
 impl Tds for Cursor<'_> {
     fn ucs2(&mut self, chars: usize) -> Result<String> {
-        Ok(codec::utf16::decode_lossy(self.take(chars * 2)?))
+        let bytes = chars
+            .checked_mul(2)
+            .ok_or_else(|| protocol_error("UCS-2 text past what this machine addresses"))?;
+        Ok(codec::utf16::decode_lossy(self.take(bytes)?))
     }
 
     fn b_varchar(&mut self) -> Result<String> {
@@ -207,37 +229,35 @@ pub trait TdsWrite {
     fn us_varchar(&mut self, text: &str) -> &mut Self;
 }
 
+// A ceiling, not a framing fault: the count says at most what its width
+// holds, and the text written is cut to the count, so the two agree.
 impl TdsWrite for Vec<u8> {
     fn b_varchar(&mut self, text: &str) -> &mut Self {
-        let units = counted(text, usize::from(u8::MAX));
-        self.byte(u8::try_from(units.len() / 2).unwrap_or(u8::MAX));
-        self.bytes(&units)
+        let mut units = codec::utf16::encode(text);
+        let chars = u8::try_from(units.len() / 2).unwrap_or(u8::MAX);
+        units.truncate(usize::from(chars).saturating_mul(2));
+        self.byte(chars).bytes(&units)
     }
 
     fn us_varchar(&mut self, text: &str) -> &mut Self {
-        let units = counted(text, usize::from(u16::MAX));
-        self.u16_le(u16::try_from(units.len() / 2).unwrap_or(u16::MAX));
-        self.bytes(&units)
+        let mut units = codec::utf16::encode(text);
+        let chars = u16::try_from(units.len() / 2).unwrap_or(u16::MAX);
+        units.truncate(usize::from(chars).saturating_mul(2));
+        self.u16_le(chars).bytes(&units)
     }
-}
-
-/// `text` as UCS-2, cut at `most` characters.
-fn counted(text: &str, most: usize) -> Vec<u8> {
-    let mut units = codec::utf16::encode(text);
-    units.truncate(most * 2);
-    units
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_message_splits_into_packets_and_reads_back_whole() {
         let payload: Vec<u8> = (0..1500u32)
             .map(|n| u8::try_from(n % 251).expect("byte"))
             .collect();
-        let bytes = packets(SQL_BATCH, &payload, MIN_PACKET_SIZE);
+        let bytes = packets(SQL_BATCH, &payload, MIN_PACKET_SIZE).expect("packets");
         assert_eq!(
             bytes.len(),
             payload.len() + 3 * HEADER_LENGTH,
@@ -255,39 +275,45 @@ mod tests {
             .expect("one");
         assert_eq!(kind, SQL_BATCH);
         assert_eq!(whole, payload);
-        let empty = packets(PRELOGIN, &[], DEFAULT_PACKET_SIZE);
+        let empty = packets(PRELOGIN, &[], DEFAULT_PACKET_SIZE).expect("packets");
         assert_eq!(empty, [PRELOGIN, END_OF_MESSAGE, 0, 8, 0, 0, 0, 0]);
         assert_eq!(
             read_message(&mut empty.as_slice()).expect("read"),
             Some((PRELOGIN, Vec::new()))
         );
-        assert!(read_message(&mut &b""[..]).expect("closed").is_none());
+        assert_matches!(read_message(&mut &b""[..]).expect("closed"), None);
     }
 
     #[test]
     fn what_is_not_a_message_is_refused() {
-        assert!(
-            read_message(&mut &[0x01, 0x01, 0, 4, 0, 0, 0, 0][..]).is_err(),
+        assert_matches!(
+            read_message(&mut &[0x01, 0x01, 0, 4, 0, 0, 0, 0][..]),
+            Err(_),
             "under eight"
         );
-        assert!(
-            read_message(&mut &[0x01, 0x01, 0, 12, 0, 0, 0, 0, 1][..]).is_err(),
+        assert_matches!(
+            read_message(&mut &[0x01, 0x01, 0, 12, 0, 0, 0, 0, 1][..]),
+            Err(_),
             "breaks off"
         );
-        let mut two = packet(SQL_BATCH, 0, b"a", 0);
-        two.extend(packet(LOGIN7, END_OF_MESSAGE, b"b", 1));
-        assert!(read_message(&mut two.as_slice()).is_err(), "changes type");
-        let open = packet(SQL_BATCH, 0, b"a", 0);
-        assert!(
-            read_message(&mut open.as_slice()).is_err(),
+        let mut two = Vec::new();
+        packet(&mut two, SQL_BATCH, 0, b"a", 0).expect("a packet");
+        packet(&mut two, LOGIN7, END_OF_MESSAGE, b"b", 1).expect("a packet");
+        assert_matches!(read_message(&mut two.as_slice()), Err(_), "changes type");
+        let mut open = Vec::new();
+        packet(&mut open, SQL_BATCH, 0, b"a", 0).expect("a packet");
+        assert_matches!(
+            read_message(&mut open.as_slice()),
+            Err(_),
             "closed mid-message"
         );
         let error = read_message(&mut &b"HTTP/1.1 400 Bad Request\r\n\r\n"[..])
             .expect_err("not the protocol");
         assert!(error.message.contains("0x48"), "{error}");
         assert!(!error.retryable);
-        assert!(
-            read_message(&mut &[0x04, 0x01, 0x80, 0x01, 0, 0, 0, 0][..]).is_err(),
+        assert_matches!(
+            read_message(&mut &[0x04, 0x01, 0x80, 0x01, 0, 0, 0, 0][..]),
+            Err(_),
             "over 32767"
         );
     }

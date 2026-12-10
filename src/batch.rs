@@ -7,7 +7,8 @@
 //! reads exactly this.
 
 use codec::cursor::Cursor;
-use transport::error::{Result, protocol_error};
+use codec::writer::ByteWriter;
+use transport::error::{Result, fitting, protocol_error};
 
 /// The transaction-descriptor header, the one every batch carries.
 const TRANSACTION_HEADER: u16 = 0x0002;
@@ -18,13 +19,14 @@ const HEADERS_LENGTH: u32 = 22;
 /// `sql` as the payload on the wire.
 #[must_use]
 pub fn encode_batch(sql: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(22 + sql.len() * 2);
-    out.extend_from_slice(&HEADERS_LENGTH.to_le_bytes());
-    out.extend_from_slice(&(HEADERS_LENGTH - 4).to_le_bytes());
-    out.extend_from_slice(&TRANSACTION_HEADER.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes()); // no transaction
-    out.extend_from_slice(&1u32.to_le_bytes()); // one outstanding request
-    out.extend(codec::utf16::encode(sql));
+    let text = codec::utf16::encode(sql);
+    let mut out = Vec::with_capacity(text.len().saturating_add(22));
+    out.u32_le(HEADERS_LENGTH)
+        .u32_le(HEADERS_LENGTH - 4)
+        .u16_le(TRANSACTION_HEADER)
+        .u64_le(0) // no transaction
+        .u32_le(1) // one outstanding request
+        .bytes(&text);
     out
 }
 
@@ -35,19 +37,21 @@ pub fn encode_batch(sql: &str) -> Vec<u8> {
 /// UTF-16.
 pub fn read_batch(body: &[u8]) -> Result<String> {
     let mut cursor = Cursor::new(body);
-    let total = usize::try_from(cursor.u32_le()?).unwrap_or(usize::MAX);
+    let total = cursor.u32_le()?;
     let rest = total
         .checked_sub(4)
         .ok_or_else(|| protocol_error("a headers length under four"))?;
+    let rest = fitting(rest, "a headers length past what this machine addresses")?;
     cursor
         .skip(rest)
-        .map_err(|_| protocol_error("headers that run past the batch"))?;
+        .map_err(|error| protocol_error(format!("headers that run past the batch: {error}")))?;
     Ok(codec::utf16::decode(cursor.remaining())?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_batch_round_trips_behind_its_headers() {
@@ -61,11 +65,12 @@ mod tests {
 
     #[test]
     fn headers_that_are_not_headers_are_refused() {
-        assert!(read_batch(&[2, 0, 0, 0]).is_err(), "under four");
-        assert!(read_batch(&[40, 0, 0, 0, 0, 0]).is_err(), "past the batch");
-        assert!(read_batch(&[0, 0]).is_err(), "no length at all");
+        assert_matches!(read_batch(&[2, 0, 0, 0]), Err(_), "under four");
+        let past = read_batch(&[40, 0, 0, 0, 0, 0]).expect_err("past the batch");
+        assert!(past.message.contains("run past the batch"), "{past}");
+        assert_matches!(read_batch(&[0, 0]), Err(_), "no length at all");
         let mut unpaired = encode_batch("");
         unpaired.extend_from_slice(&[0x00, 0xd8]);
-        assert!(read_batch(&unpaired).is_err(), "SQL that is not UTF-16");
+        assert_matches!(read_batch(&unpaired), Err(_), "SQL that is not UTF-16");
     }
 }
