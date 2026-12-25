@@ -51,7 +51,19 @@ impl Client {
         login: &Login,
         timeout: Option<Duration>,
     ) -> Result<Self> {
+        if !cfg!(test) && !login.password.is_empty() {
+            return Err(TransportError::permanent(
+                "SQL Server password login requires verified TLS",
+            ));
+        }
         let stream = socket::connect_tcp(server, timeout)?;
+        if !login.password.is_empty()
+            && !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
+        {
+            return Err(TransportError::permanent(
+                "a SQL Server fixture must be local",
+            ));
+        }
         let (reader, writer) = socket::split(stream)?;
         let mut client = Self {
             reader,

@@ -41,15 +41,9 @@ acceptance is then at-most-once.
   client, as a Send Location does. The pre-login says `ENCRYPT_NOT_SUP`
   (`src/prelogin.rs`), and a server that requires encryption is refused in
   words (`src/client.rs`).
-- **What it presents.** A user's password in LOGIN7 (`Configured::FRAMES`,
-  a login, the SQL family's default): the Location's own `secret` for its
-  `user`, or a Party's `password` identity for the user its value names
-  (ADR-0019 clause 3), read through `transport::presenting::logged_in` as
-  each login starts. The password is obscured, not encrypted
-  (`src/login.rs`). A Party's identity goes out only in a build that links
-  [xmip-core-authenticate-password](https://github.com/xmip-io/xmip-core-authenticate-password)'s
-  presenter, which the root's `transport-mssql` feature does (ADR-0019,
-  amendment 2026-12-05).
+- **Login.** A nonempty password from a Location or Party is refused before
+  connecting until verified TLS is available. Only isolated loopback tests
+  exercise password login through LOGIN7.
 - **Not spoken yet.** TLS (Transport Layer Security) from the pre-login,
   which a server forcing encryption demands; Windows login and federated
   authentication (open problem 278).
